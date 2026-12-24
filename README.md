@@ -1,5 +1,7 @@
 # EKDSend Go SDK
 
+![Preview of ekdsend-go](docs/preview.webp)
+
 The official Go SDK for the EKDSend API. Send emails, SMS, and voice calls with ease.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/ekddigital/ekdsend-go.svg)](https://pkg.go.dev/github.com/ekddigital/ekdsend-go)

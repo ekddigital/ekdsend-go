@@ -2,114 +2,125 @@ package ekdsend
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"strconv"
-	"strings"
+	"time"
 )
 
-// EmailsAPI provides access to the Email API
+// EmailsAPI provides access to the Email API.
+// Sending is POST /send; reading is GET /messages.
 type EmailsAPI struct {
 	client *Client
 }
 
 // SendEmailParams are the parameters for sending an email
 type SendEmailParams struct {
-	From        string            `json:"from"`
-	To          []string          `json:"to"`
-	Subject     string            `json:"subject"`
-	HTML        string            `json:"html,omitempty"`
-	Text        string            `json:"text,omitempty"`
-	CC          []string          `json:"cc,omitempty"`
-	BCC         []string          `json:"bcc,omitempty"`
-	ReplyTo     string            `json:"reply_to,omitempty"`
-	Attachments []Attachment      `json:"attachments,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	Tags        []string          `json:"tags,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	ScheduledAt string            `json:"scheduled_at,omitempty"`
+	From         string                 `json:"from,omitempty"` // plain address on a verified domain
+	To           []string               `json:"to"`
+	Subject      string                 `json:"subject"`
+	HTML         string                 `json:"html,omitempty"`
+	Text         string                 `json:"text,omitempty"`
+	CC           []string               `json:"cc,omitempty"`
+	BCC          []string               `json:"bcc,omitempty"`
+	ReplyTo      string                 `json:"replyTo,omitempty"`
+	Attachments  []Attachment           `json:"attachments,omitempty"`
+	Template     string                 `json:"template,omitempty"` // built-in template name
+	TemplateData map[string]interface{} `json:"templateData,omitempty"`
 }
 
 // ListEmailsParams are the parameters for listing emails
 type ListEmailsParams struct {
-	Limit    int
-	Offset   int
-	Status   string
-	FromDate string
-	ToDate   string
-	Tags     []string
+	Page   int
+	Limit  int
+	Status string
+	From   string
+	To     string
+	Search string
 }
 
-// Send sends an email
+// Send sends an email. The returned Email has status "queued".
 func (e *EmailsAPI) Send(ctx context.Context, params *SendEmailParams) (*Email, error) {
-	var resp struct {
-		Data Email `json:"data"`
+	body := struct {
+		Type string `json:"type"`
+		*SendEmailParams
+		// The server requires html or body; text alone is sent as the body
+		Body string `json:"body,omitempty"`
+	}{Type: "email", SendEmailParams: params}
+	if params.HTML == "" && params.Template == "" {
+		body.Body = params.Text
 	}
 
-	err := e.client.Post(ctx, "/emails", params, &resp)
-	if err != nil {
+	var resp struct {
+		MessageID string    `json:"messageId"`
+		QueuedAt  time.Time `json:"queuedAt"`
+	}
+	if err := e.client.Post(ctx, "/send", body, &resp); err != nil {
 		return nil, err
 	}
 
-	return &resp.Data, nil
+	return &Email{
+		ID: resp.MessageID, Status: "queued", CreatedAt: resp.QueuedAt,
+		From: params.From, To: params.To, Subject: params.Subject,
+	}, nil
 }
 
 // Get retrieves an email by ID
 func (e *EmailsAPI) Get(ctx context.Context, emailID string) (*Email, error) {
 	var resp struct {
-		Data Email `json:"data"`
+		Data apiMessage `json:"data"`
 	}
-
-	err := e.client.Get(ctx, fmt.Sprintf("/emails/%s", emailID), nil, &resp)
-	if err != nil {
+	if err := e.client.Get(ctx, "/messages/"+url.PathEscape(emailID), nil, &resp); err != nil {
 		return nil, err
 	}
-
-	return &resp.Data, nil
+	email := resp.Data.email()
+	return &email, nil
 }
 
-// List retrieves a paginated list of emails
+// List retrieves one page of emails
 func (e *EmailsAPI) List(ctx context.Context, params *ListEmailsParams) (*PaginatedResponse[Email], error) {
 	if params == nil {
-		params = &ListEmailsParams{Limit: 20, Offset: 0}
+		params = &ListEmailsParams{}
 	}
 
-	query := url.Values{}
-	query.Set("limit", strconv.Itoa(params.Limit))
-	query.Set("offset", strconv.Itoa(params.Offset))
+	query := url.Values{"channel": {"email"}}
+	if params.Page > 0 {
+		query.Set("page", strconv.Itoa(params.Page))
+	}
+	if params.Limit > 0 {
+		query.Set("limit", strconv.Itoa(params.Limit))
+	}
+	setIf(query, "status", params.Status)
+	setIf(query, "from", params.From)
+	setIf(query, "to", params.To)
+	setIf(query, "search", params.Search)
 
-	if params.Status != "" {
-		query.Set("status", params.Status)
+	var resp struct {
+		Data struct {
+			Messages   []apiMessage `json:"messages"`
+			Pagination struct {
+				Page  int `json:"page"`
+				Limit int `json:"limit"`
+				Total int `json:"total"`
+			} `json:"pagination"`
+		} `json:"data"`
 	}
-	if params.FromDate != "" {
-		query.Set("from_date", params.FromDate)
-	}
-	if params.ToDate != "" {
-		query.Set("to_date", params.ToDate)
-	}
-	if len(params.Tags) > 0 {
-		query.Set("tags", strings.Join(params.Tags, ","))
-	}
-
-	var resp PaginatedResponse[Email]
-	err := e.client.Get(ctx, "/emails", query, &resp)
-	if err != nil {
+	if err := e.client.Get(ctx, "/messages", query, &resp); err != nil {
 		return nil, err
 	}
 
-	return &resp, nil
+	paging := resp.Data.Pagination
+	out := &PaginatedResponse[Email]{
+		Total: paging.Total, Limit: paging.Limit, Page: paging.Page,
+		Offset: (paging.Page - 1) * paging.Limit,
+	}
+	for i := range resp.Data.Messages {
+		out.Data = append(out.Data, resp.Data.Messages[i].email())
+	}
+	return out, nil
 }
 
-// Cancel cancels a scheduled email
-func (e *EmailsAPI) Cancel(ctx context.Context, emailID string) (*Email, error) {
-	var resp struct {
-		Data Email `json:"data"`
+func setIf(query url.Values, key, value string) {
+	if value != "" {
+		query.Set(key, value)
 	}
-
-	err := e.client.Delete(ctx, fmt.Sprintf("/emails/%s", emailID), &resp)
-	if err != nil {
-		return nil, err
-	}
-
-	return &resp.Data, nil
 }

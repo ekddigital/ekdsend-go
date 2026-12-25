@@ -1,80 +1,68 @@
 package ekdsend
 
-import "time"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
 
-// Email represents an email object
+// Email represents an email
 type Email struct {
-	ID          string            `json:"id"`
-	Status      string            `json:"status"`
-	From        string            `json:"from"`
-	To          []string          `json:"to"`
-	Subject     string            `json:"subject"`
-	HTML        string            `json:"html,omitempty"`
-	Text        string            `json:"text,omitempty"`
-	CC          []string          `json:"cc,omitempty"`
-	BCC         []string          `json:"bcc,omitempty"`
-	ReplyTo     string            `json:"reply_to,omitempty"`
-	Tags        []string          `json:"tags,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	SentAt      *time.Time        `json:"sent_at,omitempty"`
-	DeliveredAt *time.Time        `json:"delivered_at,omitempty"`
+	ID          string
+	Status      string
+	From        string
+	To          []string
+	Subject     string
+	HTML        string
+	Text        string
+	Error       string
+	CreatedAt   time.Time
+	SentAt      *time.Time
+	DeliveredAt *time.Time
+	BouncedAt   *time.Time
 }
 
-// SMS represents an SMS message object
+// SMS represents a text message
 type SMS struct {
-	ID          string            `json:"id"`
-	Status      string            `json:"status"`
-	To          string            `json:"to"`
-	From        string            `json:"from,omitempty"`
-	Message     string            `json:"message"`
-	Segments    int               `json:"segments"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	SentAt      *time.Time        `json:"sent_at,omitempty"`
-	DeliveredAt *time.Time        `json:"delivered_at,omitempty"`
+	ID          string
+	Status      string
+	To          string
+	From        string
+	Message     string
+	Segments    int
+	Error       string
+	CreatedAt   time.Time
+	SentAt      *time.Time
+	DeliveredAt *time.Time
 }
 
-// VoiceCall represents a voice call object
+// VoiceCall represents a voice call
 type VoiceCall struct {
-	ID               string            `json:"id"`
-	Status           string            `json:"status"`
-	To               string            `json:"to"`
-	From             string            `json:"from"`
-	TTSMessage       string            `json:"tts_message,omitempty"`
-	AudioURL         string            `json:"audio_url,omitempty"`
-	Voice            string            `json:"voice"`
-	Language         string            `json:"language"`
-	Record           bool              `json:"record"`
-	MachineDetection bool              `json:"machine_detection"`
-	Duration         *int              `json:"duration,omitempty"`
-	RecordingURL     string            `json:"recording_url,omitempty"`
-	Metadata         map[string]string `json:"metadata,omitempty"`
-	CreatedAt        time.Time         `json:"created_at"`
-	AnsweredAt       *time.Time        `json:"answered_at,omitempty"`
-	EndedAt          *time.Time        `json:"ended_at,omitempty"`
-}
-
-// Recording represents a call recording
-type Recording struct {
-	URL       string    `json:"url"`
-	Duration  int       `json:"duration"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string     `json:"id"`
+	Status    string     `json:"status"`
+	To        string     `json:"to"`
+	From      string     `json:"from"`
+	Direction string     `json:"direction"`
+	Duration  *float64   `json:"duration"`
+	CreatedAt time.Time  `json:"createdAt"`
+	StartedAt *time.Time `json:"startedAt"`
+	EndedAt   *time.Time `json:"endedAt"`
 }
 
 // Attachment represents an email attachment
 type Attachment struct {
 	Filename    string `json:"filename"`
-	Content     string `json:"content"`
-	ContentType string `json:"content_type,omitempty"`
+	Content     string `json:"content"` // base64
+	ContentType string `json:"contentType,omitempty"`
 }
 
 // PaginatedResponse is a generic paginated response
 type PaginatedResponse[T any] struct {
-	Data   []T `json:"data"`
-	Total  int `json:"total"`
-	Limit  int `json:"limit"`
-	Offset int `json:"offset"`
+	Data   []T
+	Total  int
+	Limit  int
+	Offset int
+	Page   int // set for emails and calls
 }
 
 // HasMore returns true if there are more pages
@@ -85,4 +73,78 @@ func (p *PaginatedResponse[T]) HasMore() bool {
 // NextOffset returns the offset for the next page
 func (p *PaginatedResponse[T]) NextOffset() int {
 	return p.Offset + p.Limit
+}
+
+// apiTimes holds the message times, nested under "timestamps" on single reads
+type apiTimes struct {
+	Created   *time.Time `json:"created"`
+	Sent      *time.Time `json:"sent"`
+	Delivered *time.Time `json:"delivered"`
+	Bounced   *time.Time `json:"bounced"`
+}
+
+// apiMessage is an email or text as GET /messages and GET /sms return it
+type apiMessage struct {
+	ID          string          `json:"id"`
+	Status      string          `json:"status"`
+	From        string          `json:"from"`
+	To          json.RawMessage `json:"to"` // a list, or one number in the SMS list
+	Subject     string          `json:"subject"`
+	HTMLBody    string          `json:"htmlBody"`
+	TextBody    string          `json:"textBody"`
+	Message     string          `json:"message"`
+	Segments    int             `json:"segments"`
+	Error       string          `json:"error"`
+	Timestamps  *apiTimes       `json:"timestamps"`
+	CreatedAt   *time.Time      `json:"createdAt"`
+	SentAt      *time.Time      `json:"sentAt"`
+	DeliveredAt *time.Time      `json:"deliveredAt"`
+	BouncedAt   *time.Time      `json:"bouncedAt"`
+}
+
+func (m *apiMessage) times() apiTimes {
+	if m.Timestamps != nil {
+		return *m.Timestamps
+	}
+	return apiTimes{m.CreatedAt, m.SentAt, m.DeliveredAt, m.BouncedAt}
+}
+
+func (m *apiMessage) recipients() []string {
+	var list []string
+	if json.Unmarshal(m.To, &list) != nil {
+		var one string
+		if json.Unmarshal(m.To, &one) == nil && one != "" {
+			list = []string{one}
+		}
+	}
+	return list
+}
+
+func deref(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
+}
+
+func (m *apiMessage) email() Email {
+	t := m.times()
+	return Email{
+		ID: m.ID, Status: strings.ToLower(m.Status), From: m.From, To: m.recipients(),
+		Subject: m.Subject, HTML: m.HTMLBody, Text: m.TextBody, Error: m.Error,
+		CreatedAt: deref(t.Created), SentAt: t.Sent, DeliveredAt: t.Delivered, BouncedAt: t.Bounced,
+	}
+}
+
+func (m *apiMessage) sms() SMS {
+	t := m.times()
+	s := SMS{
+		ID: m.ID, Status: strings.ToLower(m.Status), From: m.From, Message: m.Message,
+		Segments: m.Segments, Error: m.Error,
+		CreatedAt: deref(t.Created), SentAt: t.Sent, DeliveredAt: t.Delivered,
+	}
+	if to := m.recipients(); len(to) > 0 {
+		s.To = to[0]
+	}
+	return s
 }

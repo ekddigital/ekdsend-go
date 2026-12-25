@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +31,7 @@ import (
 
 const (
 	Version        = "1.1.0"
-	DefaultBaseURL = "https://es.ekddigital.com/v1"
+	DefaultBaseURL = "https://es.ekddigital.com/api/v1"
 	DefaultTimeout = 30 * time.Second
 )
 
@@ -137,13 +138,13 @@ func (c *Client) Request(ctx context.Context, method, path string, body interfac
 	reqURL := fmt.Sprintf("%s%s", c.baseURL, path)
 
 	// Prepare body
-	var bodyReader io.Reader
+	var jsonBody []byte
 	if body != nil {
-		jsonBody, err := json.Marshal(body)
+		var err error
+		jsonBody, err = json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("failed to marshal request body: %w", err)
 		}
-		bodyReader = bytes.NewReader(jsonBody)
 
 		if c.debug {
 			fmt.Printf("[EKDSend] %s %s\n", method, path)
@@ -151,42 +152,41 @@ func (c *Client) Request(ctx context.Context, method, path string, body interfac
 		}
 	}
 
-	// Create request
-	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Set headers
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", fmt.Sprintf("ekdsend-go/%s", Version))
-
-	// Execute request with retries
+	// Execute request with retries. Reads are retried; a POST only when rate
+	// limited, so that nothing is sent twice.
 	var resp *http.Response
 	maxRetries := 3
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		resp, err = c.httpClient.Do(req)
+	for attempt := 0; ; attempt++ {
+		// A new request each time: a body can only be read once
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(jsonBody))
 		if err != nil {
-			if attempt < maxRetries {
-				time.Sleep(time.Duration(1<<attempt) * time.Second)
-				continue
+			return fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", fmt.Sprintf("ekdsend-go/%s", Version))
+
+		resp, err = c.httpClient.Do(req)
+		retry := attempt < maxRetries
+		if err != nil {
+			if !retry || method != http.MethodGet {
+				return fmt.Errorf("request failed: %w", err)
 			}
-			return fmt.Errorf("request failed: %w", err)
+		} else {
+			retry = retry && (resp.StatusCode == 429 || (method == http.MethodGet && resp.StatusCode >= 500))
+			if !retry {
+				break
+			}
+			resp.Body.Close()
 		}
 
-		// Check for retryable status codes
-		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			if attempt < maxRetries {
-				resp.Body.Close()
-				time.Sleep(time.Duration(1<<attempt) * time.Second)
-				continue
-			}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(1<<attempt) * time.Second):
 		}
-
-		break
 	}
 	defer resp.Body.Close()
 
@@ -202,7 +202,7 @@ func (c *Client) Request(ctx context.Context, method, path string, body interfac
 
 	// Handle error responses
 	if resp.StatusCode >= 400 {
-		return c.handleError(resp.StatusCode, respBody, resp.Header.Get("x-request-id"))
+		return c.handleError(resp.StatusCode, respBody, resp.Header)
 	}
 
 	// Parse response
@@ -216,23 +216,30 @@ func (c *Client) Request(ctx context.Context, method, path string, body interfac
 }
 
 // handleError parses and returns the appropriate error type
-func (c *Client) handleError(statusCode int, body []byte, requestID string) error {
+func (c *Client) handleError(statusCode int, body []byte, header http.Header) error {
+	requestID := header.Get("x-request-id")
+
+	// The API answers {"error": {...}} or {"error": "text", "code": "..."}
+	var raw struct {
+		Error json.RawMessage `json:"error"`
+		Code  string          `json:"code"`
+	}
 	var errResp struct {
 		Error struct {
-			Message    string                 `json:"message"`
-			Code       string                 `json:"code"`
-			Details    map[string]interface{} `json:"details"`
-			RetryAfter int                    `json:"retry_after"`
-		} `json:"error"`
+			Message string                 `json:"message"`
+			Code    string                 `json:"code"`
+			Details map[string]interface{} `json:"details"`
+		}
 	}
 
-	if err := json.Unmarshal(body, &errResp); err != nil {
-		return &EKDSendError{
-			Message:    "API request failed",
-			StatusCode: statusCode,
-			Code:       "UNKNOWN_ERROR",
-			RequestID:  requestID,
+	if err := json.Unmarshal(body, &raw); err == nil {
+		if err := json.Unmarshal(raw.Error, &errResp.Error); err != nil {
+			errResp.Error.Code = raw.Code
+			_ = json.Unmarshal(raw.Error, &errResp.Error.Message)
 		}
+	}
+	if errResp.Error.Message == "" {
+		errResp.Error.Message = "API request failed"
 	}
 
 	switch statusCode {
@@ -272,7 +279,7 @@ func (c *Client) handleError(statusCode int, body []byte, requestID string) erro
 				Code:       "RATE_LIMIT_EXCEEDED",
 				RequestID:  requestID,
 			},
-			RetryAfter: errResp.Error.RetryAfter,
+			RetryAfter: retryAfter(header),
 		}
 	default:
 		return &EKDSendError{
@@ -300,4 +307,12 @@ func (c *Client) Post(ctx context.Context, path string, body interface{}, result
 // Delete makes a DELETE request
 func (c *Client) Delete(ctx context.Context, path string, result interface{}) error {
 	return c.Request(ctx, http.MethodDelete, path, nil, result)
+}
+
+func retryAfter(header http.Header) int {
+	seconds, err := strconv.Atoi(header.Get("Retry-After"))
+	if err != nil {
+		return 60
+	}
+	return seconds
 }

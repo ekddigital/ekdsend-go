@@ -3,132 +3,94 @@ package ekdsend
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 )
 
-// VoiceAPI provides access to the Voice API
+// VoiceAPI provides access to the Voice API.
+// Calls are at /calls; cancelling a queued call is DELETE /voice/{id}.
 type VoiceAPI struct {
 	client *Client
 }
 
-// CreateCallParams are the parameters for creating a voice call
+// CreateCallParams are the parameters for placing a call. Set Message or AudioURL.
 type CreateCallParams struct {
-	To               string            `json:"to"`
-	From             string            `json:"from"`
-	TTSMessage       string            `json:"tts_message,omitempty"`
-	AudioURL         string            `json:"audio_url,omitempty"`
-	Voice            string            `json:"voice,omitempty"`
-	Language         string            `json:"language,omitempty"`
-	Record           bool              `json:"record,omitempty"`
-	MachineDetection bool              `json:"machine_detection,omitempty"`
-	WebhookURL       string            `json:"webhook_url,omitempty"`
-	Metadata         map[string]string `json:"metadata,omitempty"`
+	To       string `json:"to"`
+	From     string `json:"from,omitempty"`
+	Message  string `json:"message,omitempty"`  // read out to the person
+	AudioURL string `json:"audioUrl,omitempty"` // played instead of Message
 }
 
 // ListCallsParams are the parameters for listing calls
 type ListCallsParams struct {
-	Limit    int
-	Offset   int
-	Status   string
-	FromDate string
-	ToDate   string
+	Page      int
+	Limit     int
+	Status    string
+	Direction string
+	Start     string
+	End       string
 }
 
-// Create creates a new voice call
+// Create places a voice call
 func (v *VoiceAPI) Create(ctx context.Context, params *CreateCallParams) (*VoiceCall, error) {
-	if params.TTSMessage == "" && params.AudioURL == "" {
-		return nil, errors.New("either TTSMessage or AudioURL is required")
+	if params.Message == "" && params.AudioURL == "" {
+		return nil, errors.New("either Message or AudioURL is required")
 	}
 
-	// Set defaults
-	if params.Voice == "" {
-		params.Voice = "alloy"
-	}
-	if params.Language == "" {
-		params.Language = "en-US"
-	}
-
-	var resp struct {
-		Data VoiceCall `json:"data"`
-	}
-
-	err := v.client.Post(ctx, "/calls", params, &resp)
-	if err != nil {
+	var call VoiceCall
+	if err := v.client.Post(ctx, "/calls", params, &call); err != nil {
 		return nil, err
 	}
-
-	return &resp.Data, nil
+	return &call, nil
 }
 
 // Get retrieves a call by ID
 func (v *VoiceAPI) Get(ctx context.Context, callID string) (*VoiceCall, error) {
-	var resp struct {
-		Data VoiceCall `json:"data"`
-	}
-
-	err := v.client.Get(ctx, fmt.Sprintf("/calls/%s", callID), nil, &resp)
-	if err != nil {
+	var call VoiceCall
+	if err := v.client.Get(ctx, "/calls/"+url.PathEscape(callID), nil, &call); err != nil {
 		return nil, err
 	}
-
-	return &resp.Data, nil
+	return &call, nil
 }
 
-// List retrieves a paginated list of calls
+// List retrieves one page of calls
 func (v *VoiceAPI) List(ctx context.Context, params *ListCallsParams) (*PaginatedResponse[VoiceCall], error) {
 	if params == nil {
-		params = &ListCallsParams{Limit: 20, Offset: 0}
+		params = &ListCallsParams{}
 	}
 
 	query := url.Values{}
-	query.Set("limit", strconv.Itoa(params.Limit))
-	query.Set("offset", strconv.Itoa(params.Offset))
+	if params.Page > 0 {
+		query.Set("page", strconv.Itoa(params.Page))
+	}
+	if params.Limit > 0 {
+		query.Set("limit", strconv.Itoa(params.Limit))
+	}
+	setIf(query, "status", params.Status)
+	setIf(query, "direction", params.Direction)
+	setIf(query, "start", params.Start)
+	setIf(query, "end", params.End)
 
-	if params.Status != "" {
-		query.Set("status", params.Status)
+	var resp struct {
+		Data       []VoiceCall `json:"data"`
+		Pagination struct {
+			Page  int `json:"page"`
+			Limit int `json:"limit"`
+			Total int `json:"total"`
+		} `json:"pagination"`
 	}
-	if params.FromDate != "" {
-		query.Set("from_date", params.FromDate)
-	}
-	if params.ToDate != "" {
-		query.Set("to_date", params.ToDate)
-	}
-
-	var resp PaginatedResponse[VoiceCall]
-	err := v.client.Get(ctx, "/calls", query, &resp)
-	if err != nil {
+	if err := v.client.Get(ctx, "/calls", query, &resp); err != nil {
 		return nil, err
 	}
 
-	return &resp, nil
+	paging := resp.Pagination
+	return &PaginatedResponse[VoiceCall]{
+		Data: resp.Data, Total: paging.Total, Limit: paging.Limit, Page: paging.Page,
+		Offset: (paging.Page - 1) * paging.Limit,
+	}, nil
 }
 
-// Hangup hangs up an active call
-func (v *VoiceAPI) Hangup(ctx context.Context, callID string) (*VoiceCall, error) {
-	var resp struct {
-		Data VoiceCall `json:"data"`
-	}
-
-	err := v.client.Delete(ctx, fmt.Sprintf("/calls/%s", callID), &resp)
-	if err != nil {
-		return nil, err
-	}
-
-	return &resp.Data, nil
-}
-
-// GetRecording retrieves the recording for a call
-func (v *VoiceAPI) GetRecording(ctx context.Context, callID string) (*Recording, error) {
-	var resp struct {
-		Data Recording `json:"data"`
-	}
-
-	err := v.client.Get(ctx, fmt.Sprintf("/calls/%s/recording", callID), nil, &resp)
-	if err != nil {
-		return nil, err
-	}
-
-	return &resp.Data, nil
+// Cancel cancels a call that has not been dialled yet
+func (v *VoiceAPI) Cancel(ctx context.Context, callID string) error {
+	return v.client.Delete(ctx, "/voice/"+url.PathEscape(callID), nil)
 }

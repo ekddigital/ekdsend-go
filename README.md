@@ -59,7 +59,7 @@ import (
 
 client, err := ekdsend.New(
 	"ek_live_xxxxxxxxxxxxx",
-	ekdsend.WithBaseURL("https://es.ekddigital.com/v1"),  // Custom base URL
+	ekdsend.WithBaseURL("https://es.ekddigital.com/api/v1"),  // Custom base URL
 	ekdsend.WithTimeout(60*time.Second),                 // Request timeout
 	ekdsend.WithHTTPClient(&http.Client{}),              // Custom HTTP client
 	ekdsend.WithDebug(true),                             // Enable debug logging
@@ -67,6 +67,8 @@ client, err := ekdsend.New(
 ```
 
 ## Email API
+
+The sender must be a plain address (no display name) on a domain you have verified.
 
 ### Send Email
 
@@ -78,72 +80,35 @@ email, err := client.Emails.Send(ctx, &ekdsend.SendEmailParams{
 	HTML:    "<h1>Newsletter</h1><p>Your weekly update.</p>",
 	Text:    "Newsletter\n\nYour weekly update.",
 	CC:      []string{"cc@example.com"},
-	BCC:     []string{"bcc1@example.com", "bcc2@example.com"},
+	BCC:     []string{"bcc@example.com"},
 	ReplyTo: "support@yourdomain.com",
-	Tags:    []string{"newsletter", "weekly"},
-	Metadata: map[string]string{
-		"campaign_id": "spring-2024",
-	},
 })
 ```
 
 ### With Attachments
 
 ```go
-import "encoding/base64"
-
 pdfContent, _ := os.ReadFile("report.pdf")
-encoded := base64.StdEncoding.EncodeToString(pdfContent)
 
 email, err := client.Emails.Send(ctx, &ekdsend.SendEmailParams{
 	From:    "reports@yourdomain.com",
 	To:      []string{"manager@company.com"},
 	Subject: "Monthly Report",
 	HTML:    "<p>Please find the report attached.</p>",
-	Attachments: []ekdsend.Attachment{
-		{
-			Filename:    "report.pdf",
-			Content:     encoded,
-			ContentType: "application/pdf",
-		},
-	},
+	Attachments: []ekdsend.Attachment{{
+		Filename:    "report.pdf",
+		Content:     base64.StdEncoding.EncodeToString(pdfContent),
+		ContentType: "application/pdf",
+	}},
 })
-```
-
-### Schedule Email
-
-```go
-import "time"
-
-sendTime := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
-
-email, err := client.Emails.Send(ctx, &ekdsend.SendEmailParams{
-	From:        "hello@yourdomain.com",
-	To:          []string{"user@example.com"},
-	Subject:     "Reminder",
-	HTML:        "<p>Don't forget your meeting tomorrow!</p>",
-	ScheduledAt: sendTime,
-})
-
-// Cancel scheduled email
-cancelled, err := client.Emails.Cancel(ctx, email.ID)
 ```
 
 ### Retrieve & List Emails
 
 ```go
-// Get specific email
-email, err := client.Emails.Get(ctx, "em_xxxxxxxxxxxxx")
-fmt.Printf("Status: %s\n", email.Status)
+email, err = client.Emails.Get(ctx, email.ID)
 
-// List emails with filters
-result, err := client.Emails.List(ctx, &ekdsend.ListEmailsParams{
-	Limit:    50,
-	Status:   "delivered",
-	FromDate: "2024-01-01T00:00:00Z",
-	Tags:     []string{"transactional"},
-})
-
+result, err := client.Emails.List(ctx, &ekdsend.ListEmailsParams{Page: 1, Limit: 50, Status: "delivered"})
 for _, email := range result.Data {
 	fmt.Printf("%s: %s - %s\n", email.ID, email.Subject, email.Status)
 }
@@ -151,98 +116,38 @@ for _, email := range result.Data {
 
 ## SMS API
 
-### Send SMS
-
 ```go
 sms, err := client.SMS.Send(ctx, &ekdsend.SendSMSParams{
-	To:      "+14155551234",
+	To:      "+231770000000",
 	Message: "Your verification code is: 123456",
-	From:    "+14155559999",
-	Metadata: map[string]string{
-		"type": "verification",
-	},
 })
 
-fmt.Printf("SMS sent: %s\n", sms.ID)
+sms, err = client.SMS.Get(ctx, sms.ID)
+result, err := client.SMS.List(ctx, &ekdsend.ListSMSParams{Limit: 25})
 ```
 
-### Schedule SMS
-
-```go
-sendTime := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
-
-sms, err := client.SMS.Send(ctx, &ekdsend.SendSMSParams{
-	To:          "+14155551234",
-	Message:     "Your appointment is in 1 hour!",
-	ScheduledAt: sendTime,
-})
-```
-
-### Retrieve & List SMS
-
-```go
-// Get specific SMS
-sms, err := client.SMS.Get(ctx, "sms_xxxxxxxxxxxxx")
-
-// List SMS messages
-result, err := client.SMS.List(ctx, &ekdsend.ListSMSParams{
-	Limit:  25,
-	Status: "delivered",
-})
-
-for _, msg := range result.Data {
-	fmt.Printf("%s: %s - %s\n", msg.ID, msg.To, msg.Status)
-}
-```
+Optional on send: `From`, `Kind` (`"transactional"` or `"marketing"`), `IdempotencyKey`.
 
 ## Voice API
 
-### Make a Call with Text-to-Speech
-
 ```go
 call, err := client.Calls.Create(ctx, &ekdsend.CreateCallParams{
-	To:               "+14155551234",
-	From:             "+14155559999",
-	TTSMessage:       "Hello! This is an important message from EKDSend.",
-	Voice:            "alloy",    // alloy, echo, fable, onyx, nova, shimmer
-	Language:         "en-US",
-	Record:           true,
-	MachineDetection: true,
+	To:      "+231770000000",
+	Message: "Hello! This is a reminder about your appointment.",
 })
 
-fmt.Printf("Call initiated: %s\n", call.ID)
+call, err = client.Calls.Get(ctx, call.ID)
+result, err := client.Calls.List(ctx, &ekdsend.ListCallsParams{Limit: 20})
+
+// Only works while the call is still queued
+err = client.Calls.Cancel(ctx, call.ID)
 ```
 
-### Make a Call with Audio File
+Set `AudioURL` to play a file instead of reading text.
 
-```go
-call, err := client.Calls.Create(ctx, &ekdsend.CreateCallParams{
-	To:       "+14155551234",
-	From:     "+14155559999",
-	AudioURL: "https://example.com/message.mp3",
-})
-```
+Scheduling, tags, custom headers and call recording are not offered by the API.
 
-### Call Management
-
-```go
-// Get call status
-call, err := client.Calls.Get(ctx, "call_xxxxxxxxxxxxx")
-fmt.Printf("Call status: %s, Duration: %ds\n", call.Status, *call.Duration)
-
-// List calls
-result, err := client.Calls.List(ctx, &ekdsend.ListCallsParams{
-	Limit:  20,
-	Status: "completed",
-})
-
-// Hang up active call
-hungUp, err := client.Calls.Hangup(ctx, "call_xxxxxxxxxxxxx")
-
-// Get call recording
-recording, err := client.Calls.GetRecording(ctx, "call_xxxxxxxxxxxxx")
-fmt.Printf("Recording URL: %s\n", recording.URL)
-```
+Sends are never repeated after a timeout or server error, so a message is not sent twice.
 
 ## Error Handling
 
